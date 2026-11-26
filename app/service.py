@@ -5,7 +5,10 @@ Core ideas
 * Chains are built by matching issuer/subject names and verifying each link's
   signature; every issuer (intermediate or root) must carry BasicConstraints
   CA=TRUE.  A chain is only usable for a cluster when it terminates at one of
-  that cluster's trusted roots.
+  that cluster's trusted roots.  Chain length is unbounded, and no chain ever
+  repeats a certificate fingerprint (the root included).  A certificate that
+  is also a trusted root may still serve as an intermediate hop toward a
+  different trusted root.
 * A chain's usable interval is the intersection of the validity periods of all
   certificates in it (clipped to the requested check window).
 * Coverage of the window is computed with an interval sweep over chain
@@ -30,10 +33,6 @@ from cryptography.hazmat.primitives.asymmetric import (
     padding,
     rsa,
 )
-
-# Safety bound so a pathological pool of intermediates cannot loop forever.
-MAX_CHAIN_DEPTH = 10
-
 
 class PemParseError(ValueError):
     """Raised when a submitted PEM block cannot be parsed as a certificate."""
@@ -141,36 +140,106 @@ def verify_child_signature(child: x509.Certificate, issuer: x509.Certificate) ->
     return True
 
 
-def _extend_paths(
-    leaf: CertWrap,
+def _unique_by_fingerprint(certs: Sequence[CertWrap]) -> list[CertWrap]:
+    """Drop repeated submissions of the same certificate, keeping first order."""
+    seen: dict[str, CertWrap] = {}
+    for cert in certs:
+        seen.setdefault(cert.fingerprint, cert)
+    return list(seen.values())
+
+
+@dataclass(frozen=True)
+class _Parent:
+    """A certificate that can appear above ``child`` in a path.
+
+    ``terminates`` means it is one of the cluster's trusted roots, so a path
+    may end here; ``continues`` means it was also submitted as an intermediate,
+    so a path may pass through it on the way to another trusted root.
+    """
+
+    cert: CertWrap
+    terminates: bool
+    continues: bool
+
+
+def _issuer_index(
+    leaves: Sequence[CertWrap],
     intermediates: Sequence[CertWrap],
     roots: Sequence[CertWrap],
+) -> dict[str, tuple[_Parent, ...]]:
+    """Map each child certificate's fingerprint to its verified issuers.
+
+    Built once per cluster: each (child, issuer) signature is verified at most
+    once no matter how many paths share that hop.  A certificate submitted both
+    as a trusted root and as an intermediate keeps both roles, so it can end a
+    path or continue one.
+    """
+    root_fps = {c.fingerprint for c in roots}
+    inter_fps = {c.fingerprint for c in intermediates}
+
+    candidates: dict[str, _Parent] = {}
+    for wrap in list(roots) + list(intermediates):
+        if not wrap.is_ca:
+            continue
+        terminates = wrap.fingerprint in root_fps
+        continues = wrap.fingerprint in inter_fps
+        existing = candidates.get(wrap.fingerprint)
+        if existing is not None:
+            terminates = terminates or existing.terminates
+            continues = continues or existing.continues
+        candidates[wrap.fingerprint] = _Parent(wrap, terminates, continues)
+
+    by_subject: dict[x509.Name, list[_Parent]] = {}
+    for cand in candidates.values():
+        by_subject.setdefault(cand.cert.cert.subject, []).append(cand)
+
+    index: dict[str, tuple[_Parent, ...]] = {}
+    for child in list(leaves) + list(intermediates):
+        if child.fingerprint in index:
+            continue
+        index[child.fingerprint] = tuple(
+            cand
+            for cand in by_subject.get(child.cert.issuer, ())
+            if verify_child_signature(child.cert, cand.cert.cert)
+        )
+    return index
+
+
+def _extend_paths(
+    leaf: CertWrap,
+    index: dict[str, tuple[_Parent, ...]],
+    trust_anchors: frozenset[str],
 ) -> list[tuple[CertWrap, ...]]:
-    """All verified paths from ``leaf`` to any of ``roots`` (leaf .. root)."""
+    """All verified paths from ``leaf`` to any trusted root (leaf .. root).
+
+    Paths may be arbitrarily long; a path never repeats a certificate
+    fingerprint (the root included), which both rules out cycles and bounds the
+    search by the finite number of distinct certificates submitted.  A
+    certificate that is also a trusted root may still serve as an intermediate
+    hop on a path ending at a *different* trusted root.
+
+    If the leaf itself is one of the trusted roots (a pinned/self-signed
+    certificate), the single-certificate path is emitted: it terminates at the
+    cluster's root without repeating that root's fingerprint.
+
+    The search is an explicit-stack DFS so chain length is not limited by the
+    Python recursion limit.
+    """
     results: list[tuple[CertWrap, ...]] = []
-
-    def dfs(path: list[CertWrap], in_path: frozenset) -> None:
+    if leaf.fingerprint in trust_anchors and leaf.is_ca:
+        results.append((leaf,))
+    stack: list[tuple[CertWrap, ...]] = [(leaf,)]
+    while stack:
+        path = stack.pop()
         current = path[-1]
-        if len(path) > MAX_CHAIN_DEPTH:
-            return
-        for root in roots:
-            if (
-                root.cert.subject == current.cert.issuer
-                and root.is_ca
-                and verify_child_signature(current.cert, root.cert)
-            ):
-                results.append(tuple(path + [root]))
-        for inter in intermediates:
-            if inter.fingerprint in in_path:
+        in_path = {c.fingerprint for c in path}
+        for parent in index.get(current.fingerprint, ()):
+            if parent.cert.fingerprint in in_path:
                 continue
-            if (
-                inter.cert.subject == current.cert.issuer
-                and inter.is_ca
-                and verify_child_signature(current.cert, inter.cert)
-            ):
-                dfs(path + [inter], in_path | {inter.fingerprint})
-
-    dfs([leaf], frozenset({leaf.fingerprint}))
+            if parent.terminates:
+                results.append(path + (parent.cert,))
+            if parent.continues:
+                stack.append(path + (parent.cert,))
     return results
 
 
@@ -182,19 +251,36 @@ def build_chains(
     window_end: datetime,
 ) -> list[Chain]:
     """Verified, de-duplicated chains for one cluster, clipped to the window."""
+    leaves = _unique_by_fingerprint(leaves)
+    intermediates = _unique_by_fingerprint(intermediates)
+    roots = _unique_by_fingerprint(roots)
+    index = _issuer_index(leaves, intermediates, roots)
+    trust_anchors = frozenset(c.fingerprint for c in roots)
     chains: list[Chain] = []
     seen: set[tuple[str, ...]] = set()
     for leaf in leaves:
-        for path in _extend_paths(leaf, intermediates, roots):
+        for path in _extend_paths(leaf, index, trust_anchors):
             key = tuple(c.fingerprint for c in path)
             if key in seen:
+                continue
+            # A path that somehow repeats a certificate is not a usable chain.
+            if len(set(key)) != len(key):
                 continue
             seen.add(key)
             start = max(max(c.not_before for c in path), window_start)
             end = min(min(c.not_after for c in path), window_end)
             if start < end:
                 chains.append(Chain(certs=path, valid_from=start, valid_until=end))
-    chains.sort(key=lambda ch: (ch.valid_from, ch.valid_until, ch.certs[0].fingerprint))
+    # The final key on the full fingerprint path keeps ordering -- and hence
+    # the chain-N numbering derived from it -- deterministic across runs.
+    chains.sort(
+        key=lambda ch: (
+            ch.valid_from,
+            ch.valid_until,
+            ch.certs[0].fingerprint,
+            tuple(c.fingerprint for c in ch.certs),
+        )
+    )
     return chains
 
 
